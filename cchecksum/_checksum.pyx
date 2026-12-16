@@ -1,4 +1,4 @@
-from cpython.bytes cimport PyBytes_GET_SIZE
+from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.sequence cimport PySequence_Fast, PySequence_Fast_GET_ITEM, PySequence_Fast_GET_SIZE
 from cpython.unicode cimport PyUnicode_AsEncodedString, PyUnicode_DecodeASCII
 from cython.parallel cimport prange
@@ -356,32 +356,45 @@ cdef inline bint is_hex_lower(unsigned char c) noexcept nogil:
     return (48 <= c <= 57) or (97 <= c <= 102)
 
 
-cdef unsigned char* lowercase_ascii_and_validate(bytes src):
+cdef bytes lowercase_ascii_and_validate(bytes src):
+    """
+    Return a lowercase copy of ``src`` without its ``0x`` prefix, after checking it is all hex.
+
+    ``src`` is only ever read: CPython shares one bytes object per single-byte value, so
+    writing into its buffer can change that value for the whole process. The normalized
+    characters go into a new bytes object, and the function returns that object rather
+    than a pointer into it, so the caller owns the memory it goes on to read.
+    """
     cdef Py_ssize_t src_len, range_start, i
-    cdef unsigned char* c_string
-    cdef unsigned char c
+    cdef const unsigned char* c_string
+    cdef unsigned char* normalized
     cdef unsigned char mapped
-    
+    cdef bytes result
+
     src_len = PyBytes_GET_SIZE(src)
     c_string = src
 
+    # if c_string[0] == b"0" and c_string[1] in (b"X", b"x")
+    if c_string[0] == 48 and c_string[1] in (88, 120):
+        range_start = 2
+    else:
+        range_start = 0
+
+    # A NULL source gives a new, uninitialized bytes object that is safe to fill in
+    # here because nothing else can hold a reference to it yet. The one exception is
+    # length 0, which returns the shared empty bytes, and the loop never writes to it.
+    result = PyBytes_FromStringAndSize(NULL, src_len - range_start)
+    normalized = <unsigned char*>PyBytes_AS_STRING(result)
+
     with nogil:
-        # if c_string[0] == b"0" and c_string[1] in (b"X", b"x")
-        if c_string[0] == 48 and c_string[1] in (88, 120):
-            range_start = 2
-        else:
-            range_start = 0
-    
         for i in range(range_start, src_len):
-            c = c_string[i]
-            mapped = CKSUM_HEX_LOWER_MAP[c]
+            mapped = CKSUM_HEX_LOWER_MAP[c_string[i]]
             if mapped == 0xFF:
                 with gil:
                     raise ValueError("when sending a str, it must be a hex string. " f"Got: {repr(src.decode('ascii'))}")
-            if mapped != c:
-                c_string[i] = mapped
-    
-    return c_string[range_start:]
+            normalized[i - range_start] = mapped
+
+    return result
 
 
 del AnyAddress, ChecksumAddress
