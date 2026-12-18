@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import time
 from binascii import unhexlify
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +9,7 @@ from functools import lru_cache
 import eth_utils
 import pytest
 
+import cchecksum
 from cchecksum import to_checksum_address, to_checksum_address_many
 
 benchmark_addresses = []
@@ -133,6 +137,70 @@ def test_value_error() -> None:
             to_checksum_address(input)
     else:
         raise RuntimeError("this should not happen")
+
+
+def test_value_error_reports_original_string() -> None:
+    # Hex characters ahead of the invalid one must not come back lowercased in the message.
+    value = "0xABCDEFG"
+    try:
+        eth_utils.to_checksum_address(value)
+    except ValueError as e:
+        with pytest.raises(ValueError, match=str(e)):
+            to_checksum_address(value)
+        with pytest.raises(ValueError, match=str(e)):
+            to_checksum_address_many([value])
+    else:
+        raise RuntimeError("this should not happen")
+
+
+@pytest.mark.parametrize("char", ["A", "B", "C", "D", "E", "F"])
+def test_single_char_str_does_not_mutate_shared_bytes(char: str) -> None:
+    # CPython keeps one shared bytes object per single-byte value, and encoding a
+    # one-character str returns it. Normalizing the address must not lowercase it in place.
+    code = ord(char)
+    with pytest.raises(ValueError, match="Unknown format"):
+        to_checksum_address(char)
+    with pytest.raises(ValueError, match="Unknown format"):
+        to_checksum_address_many([char])
+    assert char.encode("ascii")[0] == code
+    assert bytes([code])[0] == code
+
+
+def test_str_inputs_under_debug_allocator(tmp_path) -> None:
+    # The debug allocator overwrites memory as soon as it is freed, so reading a freed
+    # buffer while normalizing a str shows up as a wrong result or an exception.
+    expected = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+    values = [
+        expected,
+        expected.lower(),
+        expected.upper().replace("0X", "0x"),
+        expected.upper(),
+        expected[2:],
+        expected[2:].lower(),
+        expected[2:].upper(),
+    ]
+    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(cchecksum.__file__)))
+    script = "\n".join(
+        [
+            "import sys",
+            f"sys.path.insert(0, {package_parent!r})",
+            "from cchecksum import to_checksum_address, to_checksum_address_many",
+            f"expected = {expected!r}",
+            f"values = {values!r}",
+            "for value in values:",
+            "    assert to_checksum_address(value) == expected, value",
+            "assert to_checksum_address_many(values) == [expected] * len(values)",
+        ]
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONMALLOC": "debug"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_benchmark() -> None:
