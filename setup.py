@@ -96,8 +96,8 @@ else:
 setup(
     name="cchecksum",
     packages=find_packages(),
-    version="0.4.6",
-    description="An ~18x faster drop-in replacement for eth_utils.to_checksum_address. Raises the exact same Exceptions. Implemented in C.",
+    version="0.5.0",
+    description="A ~20x faster drop-in replacement for eth_utils.to_checksum_address. Raises the exact same Exceptions. Implemented in C.",
     long_description=long_description,
     long_description_content_type="text/markdown",
     author="BobTheBuidler",
