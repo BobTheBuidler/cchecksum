@@ -1,3 +1,4 @@
+from cpython.buffer cimport PyBUF_SIMPLE, PyBuffer_Release, PyObject_GetBuffer
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
 from cpython.sequence cimport PySequence_Fast, PySequence_Fast_GET_ITEM, PySequence_Fast_GET_SIZE
 from cpython.unicode cimport PyUnicode_AsEncodedString, PyUnicode_DecodeASCII
@@ -21,6 +22,13 @@ DEF PRANGE_THRESHOLD = 512
 
 
 # this was ripped out of eth_utils and optimized a little bit
+
+cdef extern from "Python.h":
+    unicode PyUnicode_New(Py_ssize_t size, Py_UCS4 maxchar)
+    bint PyUnicode_IS_COMPACT_ASCII(object o)
+    void* PyUnicode_DATA(object o)
+    Py_ssize_t PyUnicode_GET_LENGTH(object o)
+
 
 cdef extern from "_keccak.h":
     void keccak_256_40(const unsigned char* data, unsigned char* out) nogil
@@ -59,13 +67,25 @@ cpdef unicode to_checksum_address(value: Union[AnyAddress, str, bytes]):
     cdef const unsigned char* hex_address_bytestr
     cdef unsigned char c
     cdef unsigned char hash_out[32]
+    cdef unsigned char normalized[40]
+    cdef unicode result
 
     # Create a buffer for our result
     # 2 for "0x" prefix and 40 for the address itself
     cdef char result_buffer[42]
     result_buffer[0] = 48  # '0'
     result_buffer[1] = 120  # 'x'
-    
+
+    # Well-formed input in a common form is read straight from the object it arrived in.
+    # Everything else, including every input that has to raise, takes the general path below.
+    if normalize_directly(value, normalized):
+        keccak_256_40(normalized, hash_out)
+        populate_result_buffer(result_buffer, normalized, hash_out)
+        # A new str is filled in here before anything else can hold a reference to it.
+        result = PyUnicode_New(42, 127)
+        memcpy(PyUnicode_DATA(result), result_buffer, 42)
+        return result
+
     if isinstance(value, str):
         hex_address_bytes = lowercase_ascii_and_validate(PyUnicode_AsEncodedString(value, b"ascii", NULL))            
         hex_address_bytestr = hex_address_bytes
@@ -234,6 +254,60 @@ cpdef list to_checksum_address_many(object values):
     for i in range(n):
         output[i] = PyUnicode_DecodeASCII(result_ptr + (i * 42), 42, NULL)
     return output
+
+
+cdef inline bint normalize_directly(object value, unsigned char* normalized) except -1:
+    """
+    Write the 40 lowercase hex characters of ``value`` to ``normalized`` and return True, if
+    ``value`` is a well-formed address in one of the common forms: a plain ASCII ``str`` of 40
+    hex characters with or without a ``0x`` prefix, or 20 raw bytes as ``bytes`` or
+    ``bytearray``. Return False for anything else and leave it to the caller.
+
+    Nothing is allocated and ``value`` is only read. A ``str`` and a ``bytes`` cannot change,
+    so their memory is read in place. A ``bytearray`` can be resized by another thread, so it
+    is read through the buffer protocol, which keeps its memory in place until it is released.
+    """
+    cdef const unsigned char* source
+    cdef Py_ssize_t length, start, i
+    cdef unsigned char mapped
+    cdef unsigned char invalid = 0
+    cdef Py_buffer view
+    cdef bint is_address
+
+    if isinstance(value, str):
+        # Other str layouts (non-ASCII text, instances of str subclasses) are left to the caller.
+        if not PyUnicode_IS_COMPACT_ASCII(value):
+            return False
+        length = PyUnicode_GET_LENGTH(value)
+        source = <const unsigned char*>PyUnicode_DATA(value)
+        # if source starts with "0x" or "0X"
+        if length >= 2 and source[0] == 48 and source[1] in (88, 120):
+            start = 2
+        else:
+            start = 0
+        if length - start != 40:
+            return False
+        for i in range(40):
+            mapped = CKSUM_HEX_LOWER_MAP[source[start + i]]
+            invalid |= mapped == 0xFF
+            normalized[i] = mapped
+        return not invalid
+
+    if isinstance(value, bytes):
+        if PyBytes_GET_SIZE(value) != 20:
+            return False
+        hexlify_c_string_to_buffer(<const unsigned char*>PyBytes_AS_STRING(value), normalized, 20)
+        return True
+
+    if isinstance(value, bytearray):
+        PyObject_GetBuffer(value, &view, PyBUF_SIMPLE)
+        is_address = view.len == 20
+        if is_address:
+            hexlify_c_string_to_buffer(<const unsigned char*>view.buf, normalized, 20)
+        PyBuffer_Release(&view)
+        return is_address
+
+    return False
 
 
 cpdef bytes hexlify(const unsigned char[:] src_buffer):

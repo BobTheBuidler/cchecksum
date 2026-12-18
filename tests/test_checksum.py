@@ -1,6 +1,8 @@
 import os
+import random
 import subprocess
 import sys
+import threading
 import time
 from binascii import unhexlify
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +62,147 @@ def test_checksum_str_no_0x_prefix_mixed() -> None:
 def test_checksum_bytes() -> None:
     bytes = unhexlify("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")
     assert to_checksum_address(bytes) == "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+
+
+ADDRESS = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+ADDRESS_BYTES = unhexlify(ADDRESS[2:])
+
+
+class StrSubclass(str):
+    pass
+
+
+class BytesSubclass(bytes):
+    pass
+
+
+class BytearraySubclass(bytearray):
+    pass
+
+
+# Well-formed str, bytes and bytearray inputs are read directly from the object passed in.
+# Subclass instances and every input that has to raise go through the general code instead.
+# These tests cover both routes and the line between them.
+EVERY_INPUT_FORM = {
+    "str lower 0x": ADDRESS.lower(),
+    "str upper 0x": "0x" + ADDRESS[2:].upper(),
+    "str mixed 0x": ADDRESS,
+    "str lower 0X": "0X" + ADDRESS[2:].lower(),
+    "str upper 0X": ADDRESS.upper(),
+    "str mixed 0X": "0X" + ADDRESS[2:],
+    "str lower no prefix": ADDRESS[2:].lower(),
+    "str upper no prefix": ADDRESS[2:].upper(),
+    "str mixed no prefix": ADDRESS[2:],
+    "bytes": ADDRESS_BYTES,
+    "bytearray": bytearray(ADDRESS_BYTES),
+    "str subclass": StrSubclass(ADDRESS.lower()),
+    "str subclass no prefix": StrSubclass(ADDRESS[2:].upper()),
+    "bytes subclass": BytesSubclass(ADDRESS_BYTES),
+    "bytearray subclass": BytearraySubclass(ADDRESS_BYTES),
+}
+
+
+@pytest.mark.parametrize("value", EVERY_INPUT_FORM.values(), ids=EVERY_INPUT_FORM.keys())
+def test_checksum_every_input_form(value) -> None:
+    result = to_checksum_address(value)
+    assert result == ADDRESS
+    assert type(result) is str
+
+
+def test_checksum_matches_eth_utils_for_every_input_type() -> None:
+    rng = random.Random(55)
+    for _ in range(2000):
+        raw = bytes(rng.getrandbits(8) for _ in range(20))
+        expected = eth_utils.to_checksum_address(raw)
+        assert to_checksum_address(raw) == expected
+        assert to_checksum_address(bytearray(raw)) == expected
+        assert to_checksum_address(raw.hex()) == expected
+        assert to_checksum_address("0x" + raw.hex().upper()) == expected
+        assert to_checksum_address(expected) == expected
+
+
+@pytest.mark.parametrize("length", [0, 1, 19, 21, 32, 40])
+@pytest.mark.parametrize("kind", [bytes, bytearray, BytesSubclass, BytearraySubclass])
+def test_checksum_bytes_of_the_wrong_length(kind, length: int) -> None:
+    with pytest.raises(ValueError, match="Unknown format"):
+        to_checksum_address(kind(b"\x11" * length))
+
+
+@pytest.mark.parametrize("prefix", ["", "0x", "0X"])
+@pytest.mark.parametrize("length", [0, 1, 38, 39, 41, 42, 43])
+def test_checksum_str_of_the_wrong_length(prefix: str, length: int) -> None:
+    with pytest.raises(ValueError, match="Unknown format"):
+        to_checksum_address(prefix + "a" * length)
+
+
+@pytest.mark.parametrize("prefix", ["", "0x", "0X"])
+@pytest.mark.parametrize("position", [0, 20, 39])
+@pytest.mark.parametrize("char", ["g", "G", "x", " ", "\x00", "/", ":", "@", "`", "\x7f"])
+def test_checksum_str_with_one_invalid_character(prefix: str, position: int, char: str) -> None:
+    digits = ["a"] * 40
+    digits[position] = char
+    with pytest.raises(ValueError, match="when sending a str, it must be a hex string"):
+        to_checksum_address(prefix + "".join(digits))
+
+
+@pytest.mark.parametrize("char", ["\xe9", "\u0100", "\U0001f600"])
+@pytest.mark.parametrize("prefix", ["", "0x"])
+def test_checksum_str_that_is_not_ascii(prefix: str, char: str) -> None:
+    for value in (prefix + char * 40, prefix + "a" * 39 + char, prefix + char + "a" * 39):
+        with pytest.raises(ValueError):
+            to_checksum_address(value)
+
+
+def test_checksum_leaves_its_input_alone() -> None:
+    as_str = "0X" + ADDRESS[2:].upper()
+    as_bytes = bytes(ADDRESS_BYTES)
+    as_bytearray = bytearray(ADDRESS_BYTES)
+    for value in (as_str, as_bytes, as_bytearray):
+        copy = type(value)(value)
+        references = sys.getrefcount(value)
+        results = [to_checksum_address(value) for _ in range(100)]
+        assert value == copy
+        assert sys.getrefcount(value) == references
+        assert results == [ADDRESS] * 100
+        # every call builds its own str
+        assert len({id(result) for result in results}) == 100
+
+    # the result does not follow later changes to a bytearray
+    result = to_checksum_address(as_bytearray)
+    as_bytearray[:] = b"\x00" * 20
+    assert result == ADDRESS
+    assert to_checksum_address(as_bytearray) == "0x" + "0" * 40
+
+
+def test_checksum_bytearray_resized_by_another_thread() -> None:
+    # The first 20 bytes never change, so whenever the bytearray is 20 bytes long the answer
+    # is the same. Reading it while another thread moves its memory must not go wrong.
+    shared = bytearray(ADDRESS_BYTES)
+    stop = threading.Event()
+
+    def resize() -> None:
+        while not stop.is_set():
+            try:
+                shared.extend(bytes(4096))
+                del shared[20:]
+            except BufferError:
+                pass  # it was being read at that moment
+
+    thread = threading.Thread(target=resize)
+    thread.start()
+    deadline = time.monotonic() + 2
+    try:
+        for _ in range(20000):
+            if time.monotonic() > deadline:
+                break
+            try:
+                result = to_checksum_address(shared)
+            except ValueError:
+                continue  # it was longer than 20 bytes at that moment
+            assert result == ADDRESS
+    finally:
+        stop.set()
+        thread.join()
 
 
 def test_checksum_many_str() -> None:
@@ -178,6 +321,8 @@ def test_str_inputs_under_debug_allocator(tmp_path) -> None:
         expected[2:],
         expected[2:].lower(),
         expected[2:].upper(),
+        unhexlify(expected[2:]),
+        bytearray(unhexlify(expected[2:])),
     ]
     package_parent = os.path.dirname(os.path.dirname(os.path.abspath(cchecksum.__file__)))
     script = "\n".join(
