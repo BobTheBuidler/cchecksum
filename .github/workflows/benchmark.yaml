@@ -63,5 +63,5 @@ jobs:
         env:
           PYTEST_ADDOPTS: "-c benchmarks/pytest.ini"
         with:
-          mode: instrumentation
+          mode: simulation
           run: pytest
