@@ -1,5 +1,6 @@
 from cpython.buffer cimport PyBUF_SIMPLE, PyBuffer_Release, PyObject_GetBuffer
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize, PyBytes_GET_SIZE
+from cpython.list cimport PyList_AsTuple
 from cpython.sequence cimport PySequence_Fast, PySequence_Fast_GET_ITEM, PySequence_Fast_GET_SIZE
 from cpython.unicode cimport PyUnicode_AsEncodedString, PyUnicode_DecodeASCII
 from cython.parallel cimport prange
@@ -197,7 +198,14 @@ cpdef list to_checksum_address_many(object values):
     if isinstance(values, str):
         raise TypeError("to_checksum_address_many expects a sequence of addresses, not a str.")
 
-    seq = PySequence_Fast(values, "to_checksum_address_many expects a sequence of addresses.")
+    # Other threads can run during the loop below, and one of them could change `values`.
+    # A list is therefore copied to a tuple first: a tuple cannot change, and it holds its own
+    # references to the items. Anything else is already a tuple, or becomes a new list here
+    # that nothing else can reach.
+    if type(values) is list:
+        seq = PyList_AsTuple(values)
+    else:
+        seq = PySequence_Fast(values, "to_checksum_address_many expects a sequence of addresses.")
     n = PySequence_Fast_GET_SIZE(seq)
     if n == 0:
         return []
