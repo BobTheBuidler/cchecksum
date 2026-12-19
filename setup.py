@@ -88,6 +88,9 @@ else:
             "nonecheck": False,
             "boundscheck": False,
             "wraparound": False,
+            # Declares that the module is safe without the GIL, so importing it on a
+            # free-threaded build does not switch the GIL back on for the whole process.
+            "freethreading_compatible": True,
         },
     )
     cmdclass = {"build_ext": BuildExt}
