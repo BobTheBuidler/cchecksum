@@ -11,5 +11,4 @@ Just `pip install cchecksum`, drop it in, and run your script with a substantial
 
 Supported Python versions: CPython `3.9` through `3.15`. For full distribution-by-version coverage, see [DISTRIBUTIONS.md](./DISTRIBUTIONS.md).
 
-![image](https://github.com/user-attachments/assets/b989108f-350d-45a1-93c0-c1eaa3d8b801)
-(note to self: update that screenshot, its way old)
+<img width="626" height="196" alt="image" src="https://github.com/user-attachments/assets/36ee3e14-51ea-4996-a9e4-66615641ddaa" />
