@@ -2,6 +2,7 @@ import os
 import random
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from binascii import unhexlify
@@ -240,6 +241,78 @@ def test_checksum_many_packed_length_error() -> None:
 def test_checksum_many_invalid_item_type() -> None:
     with pytest.raises(TypeError, match="Unsupported type"):
         to_checksum_address_many([1])
+
+
+LIST_RACE_SCRIPT = """
+import sys
+import threading
+import time
+
+sys.path.insert(0, PACKAGE_PARENT)
+from cchecksum import to_checksum_address, to_checksum_address_many
+
+kind = sys.argv[1]
+raw = [bytes([i % 256, i // 256]) + bytes(18) for i in range(2000)]
+expected = {to_checksum_address(item) for item in raw}
+deadline = time.monotonic() + 2
+problems = []
+
+
+def fresh(item):
+    # A new object every time, so the one it replaces is freed.
+    return bytes(bytearray(item)) if kind == "bytes" else "0x" + item.hex()
+
+
+shared = [fresh(item) for item in raw]
+
+
+def checksum() -> None:
+    while time.monotonic() < deadline and not problems:
+        try:
+            results = to_checksum_address_many(shared)
+        except BaseException as e:
+            problems.append(repr(e))
+            return
+        if not expected.issuperset(results):
+            problems.append("wrong result")
+
+
+def change() -> None:
+    size = 500
+    while time.monotonic() < deadline and not problems:
+        shared[:] = [fresh(item) for item in raw[:size]]
+        size = 500 + (size + 37) % 1500
+
+
+threads = [threading.Thread(target=checksum) for _ in range(3)]
+threads.append(threading.Thread(target=change))
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+sys.exit("; ".join(problems) if problems else 0)
+"""
+
+
+@pytest.mark.parametrize("kind", ["bytes", "str"])
+def test_checksum_many_list_changed_by_another_thread(kind: str, tmp_path) -> None:
+    # Other threads can run while a list is being checksummed. One that replaces the items
+    # and changes the length must not make the call read freed items or past the end.
+    # This runs in its own process so that a crash is a failed test and not a dead test run.
+    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(cchecksum.__file__)))
+    script = LIST_RACE_SCRIPT.replace("PACKAGE_PARENT", repr(package_parent))
+    command = [sys.executable]
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        # A free-threaded build may still switch the GIL on at import, which would hide this.
+        command += ["-X", "gil=0"]
+    result = subprocess.run(
+        [*command, "-c", script, kind],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr or f"exit code {result.returncode}"
 
 
 def test_type_error() -> None:
