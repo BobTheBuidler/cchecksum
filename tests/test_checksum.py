@@ -315,6 +315,33 @@ def test_checksum_many_list_changed_by_another_thread(kind: str, tmp_path) -> No
     assert result.returncode == 0, result.stderr or f"exit code {result.returncode}"
 
 
+@pytest.mark.skipif(
+    not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="needs a free-threaded build"
+)
+def test_import_leaves_the_gil_off(tmp_path) -> None:
+    # On a free-threaded build, importing a module that has not declared itself safe without
+    # the GIL switches the GIL back on for the whole process. This runs in its own process
+    # because other packages imported by this test run may have switched it on already.
+    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(cchecksum.__file__)))
+    script = "\n".join(
+        [
+            "import sys",
+            f"sys.path.insert(0, {package_parent!r})",
+            "import cchecksum",
+            "assert not sys._is_gil_enabled(), 'importing cchecksum switched the GIL on'",
+        ]
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env={key: value for key, value in os.environ.items() if key != "PYTHON_GIL"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_type_error() -> None:
     input = object()
     try:
