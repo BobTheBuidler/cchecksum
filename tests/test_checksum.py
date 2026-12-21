@@ -14,7 +14,7 @@ import pytest
 
 import cchecksum
 from cchecksum import to_checksum_address, to_checksum_address_many
-from cchecksum._checksum import _cache_slot
+from cchecksum._checksum import _cache_enabled, _cache_slot, _set_cache_enabled
 
 benchmark_addresses = []
 range_start = 100000000000000000000000000000000000000000
@@ -457,6 +457,24 @@ def test_cache_switch(setting, state: str, tmp_path) -> None:
         timeout=120,
     )
     assert result.returncode == 0, result.stderr or f"exit code {result.returncode}"
+
+
+def test_cache_switched_while_running() -> None:
+    # The benchmarks turn the cache off and on inside one process. Results must stay right
+    # across every change, including for addresses stored before it was turned off.
+    was_enabled = _cache_enabled()
+    rng = random.Random(91)
+    addresses = ["0x" + rng.randbytes(20).hex() for _ in range(200)]
+    expected = [eth_utils.to_checksum_address(address) for address in addresses]
+    try:
+        for enabled in (True, False, True, False, True):
+            _set_cache_enabled(enabled)
+            assert _cache_enabled() is enabled
+            for _ in range(2):
+                assert [to_checksum_address(address) for address in addresses] == expected
+    finally:
+        _set_cache_enabled(was_enabled)
+    assert _cache_enabled() is was_enabled
 
 
 CACHE_RACE_SCRIPT = """

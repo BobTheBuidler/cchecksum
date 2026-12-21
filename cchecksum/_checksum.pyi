@@ -74,6 +74,13 @@ def cchecksum(norm_address_no_0x: bytes, address_hash_hex_no_0x: bytes) -> Check
 def _cache_enabled() -> bool:
     """Whether to_checksum_address is remembering the hashes of recently seen addresses."""
 
+def _set_cache_enabled(enabled: bool) -> None:
+    """
+    Turn the remembering of hashes on or off after import. For benchmarks and tests.
+
+    Do not call this while another thread is checksumming.
+    """
+
 def _cache_slot(normalized: bytes) -> Tuple[int, int]:
     """
     Where the cache keeps an address: its slot number and its one-byte tag.

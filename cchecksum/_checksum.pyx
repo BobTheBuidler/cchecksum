@@ -303,6 +303,19 @@ def _cache_enabled() -> bool:
     return cchecksum_cache_on != 0
 
 
+def _set_cache_enabled(bint enabled) -> None:
+    """
+    Turn the remembering of hashes on or off after import.
+
+    For the benchmarks and tests, which have to measure and check both states in one
+    process. Programs should set the ``CCHECKSUM_CACHE`` environment variable before the
+    import instead. Entries stored earlier are kept, and are used again once it is back on.
+    Do not call this while another thread is checksumming.
+    """
+    global cchecksum_cache_on
+    cchecksum_cache_on = 1 if enabled else 0
+
+
 def _cache_slot(bytes normalized) -> tuple:
     """
     Where the cache keeps an address: its slot number and its one-byte tag.
