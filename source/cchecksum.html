@@ -199,6 +199,8 @@ TypeError: If the input is not a string, bytes, or any address type.</p>
 <dd><p>Convert multiple addresses to EIP-55 checksum format.</p>
 <p>Accepts a sequence of address-like inputs (str/bytes/bytearray) or a packed
 bytes-like object containing concatenated 20-byte addresses.</p>
+<p>Every address is hashed. The cache that <a class="reference internal" href="#cchecksum.to_checksum_address" title="cchecksum.to_checksum_address"><code class="xref py py-func docutils literal notranslate"><span class="pre">to_checksum_address()</span></code></a> keeps of recently
+seen addresses is not used here, because the hashing runs without the GIL.</p>
 </dd></dl>
 
 </section>
