@@ -14,6 +14,7 @@ import pytest
 
 import cchecksum
 from cchecksum import to_checksum_address, to_checksum_address_many
+from cchecksum._checksum import _cache_enabled, _cache_slot, _set_cache_enabled
 
 benchmark_addresses = []
 range_start = 100000000000000000000000000000000000000000
@@ -340,6 +341,206 @@ def test_import_leaves_the_gil_off(tmp_path) -> None:
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
+
+
+def _addresses_in_one_cache_slot(count: int, same_tag: bool) -> list:
+    """
+    Find ``count`` addresses that to_checksum_address keeps in the same cache slot, so that
+    each one pushes the others out of it.
+
+    With ``same_tag`` their one-byte tags match as well, which leaves it to the comparison of
+    the whole address to tell them apart. Without it every tag is different.
+    """
+    rng = random.Random(55)
+    found = {}
+    while True:
+        address = "0x" + rng.randbytes(20).hex()
+        slot, tag = _cache_slot(address[2:].encode())
+        if same_tag:
+            group = found.setdefault((slot, tag), {})
+            group[address] = address
+        else:
+            group = found.setdefault(slot, {})
+            group.setdefault(tag, address)
+        if len(group) == count:
+            return list(group.values())
+
+
+@pytest.mark.parametrize("same_tag", [False, True], ids=["different tags", "same tag"])
+def test_checksum_addresses_that_share_a_cache_slot(same_tag: bool) -> None:
+    # The cache has one place for each address, and these three have the same place. Whichever
+    # was checksummed last is the one remembered, and none may ever get another's result.
+    addresses = _addresses_in_one_cache_slot(3, same_tag)
+    assert len({_cache_slot(address[2:].encode())[0] for address in addresses}) == 1
+    expected = [eth_utils.to_checksum_address(address) for address in addresses]
+    for _ in range(3):
+        # In turn: every call finds another address in the slot and replaces it.
+        for address, result in zip(addresses, expected):
+            assert to_checksum_address(address) == result
+        # Back to back: the calls after the first find their own address in the slot.
+        for address, result in zip(addresses, expected):
+            assert to_checksum_address(address) == result
+            assert to_checksum_address(bytes.fromhex(address[2:])) == result
+            assert to_checksum_address(result) == result
+
+
+def test_checksum_repeated_addresses_match_eth_utils() -> None:
+    # The first call for an address computes its hash and the later ones reuse it, whatever
+    # form the address arrives in.
+    rng = random.Random(77)
+    for _ in range(500):
+        raw = rng.randbytes(20)
+        expected = eth_utils.to_checksum_address(raw)
+        forms = (
+            raw,
+            bytearray(raw),
+            raw.hex(),
+            "0x" + raw.hex(),
+            "0X" + raw.hex().upper(),
+            expected,
+        )
+        for _ in range(3):
+            for value in forms:
+                assert to_checksum_address(value) == expected
+
+
+def test_checksum_more_addresses_than_the_cache_holds() -> None:
+    # Far more addresses than the cache has room for, twice over, so remembered addresses are
+    # replaced all the time. to_checksum_address_many does not use the cache, which makes it
+    # an independent check here.
+    rng = random.Random(99)
+    addresses = ["0x" + rng.randbytes(20).hex() for _ in range(200_000)]
+    expected = to_checksum_address_many(addresses)
+    for _ in range(2):
+        assert [to_checksum_address(address) for address in addresses] == expected
+
+
+CACHE_SWITCH_SCRIPT = """
+import random
+import sys
+
+sys.path.insert(0, PACKAGE_PARENT)
+from cchecksum import to_checksum_address, to_checksum_address_many
+from cchecksum._checksum import _cache_enabled
+
+if _cache_enabled() is not (sys.argv[1] == "on"):
+    sys.exit(f"the cache is {'on' if _cache_enabled() else 'off'}")
+rng = random.Random(7)
+raw = [rng.randbytes(20) for _ in range(2000)]
+expected = to_checksum_address_many(raw)
+for _ in range(3):
+    for item, result in zip(raw, expected):
+        for value in (item, "0x" + item.hex(), item.hex().upper(), result):
+            if to_checksum_address(value) != result:
+                sys.exit(f"wrong result for {value!r}")
+"""
+
+
+@pytest.mark.parametrize(
+    "setting, state",
+    [(None, "on"), ("1", "on"), ("0", "off"), ("false", "off"), (" OFF ", "off"), ("no", "off")],
+)
+def test_cache_switch(setting, state: str, tmp_path) -> None:
+    # CCHECKSUM_CACHE is read once, when cchecksum is imported, so each setting needs a
+    # process of its own. Results must be right with the cache off as well as on.
+    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(cchecksum.__file__)))
+    script = CACHE_SWITCH_SCRIPT.replace("PACKAGE_PARENT", repr(package_parent))
+    env = {key: value for key, value in os.environ.items() if key != "CCHECKSUM_CACHE"}
+    if setting is not None:
+        env["CCHECKSUM_CACHE"] = setting
+    result = subprocess.run(
+        [sys.executable, "-c", script, state],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr or f"exit code {result.returncode}"
+
+
+def test_cache_switched_while_running() -> None:
+    # The benchmarks turn the cache off and on inside one process. Results must stay right
+    # across every change, including for addresses stored before it was turned off.
+    was_enabled = _cache_enabled()
+    rng = random.Random(91)
+    addresses = ["0x" + rng.randbytes(20).hex() for _ in range(200)]
+    expected = [eth_utils.to_checksum_address(address) for address in addresses]
+    try:
+        for enabled in (True, False, True, False, True):
+            _set_cache_enabled(enabled)
+            assert _cache_enabled() is enabled
+            for _ in range(2):
+                assert [to_checksum_address(address) for address in addresses] == expected
+    finally:
+        _set_cache_enabled(was_enabled)
+    assert _cache_enabled() is was_enabled
+
+
+CACHE_RACE_SCRIPT = """
+import random
+import sys
+import threading
+import time
+
+sys.path.insert(0, PACKAGE_PARENT)
+from cchecksum import to_checksum_address, to_checksum_address_many
+from cchecksum._checksum import _cache_enabled, _cache_slot
+
+assert _cache_enabled() and not sys._is_gil_enabled()
+
+# Three addresses that the cache keeps in one slot under one tag. Every call that does not
+# find its own address there overwrites the slot while other threads are reading it.
+rng = random.Random(55)
+found = {}
+while True:
+    address = "0x" + rng.randbytes(20).hex()
+    group = found.setdefault(_cache_slot(address[2:].encode()), [])
+    group.append(address)
+    if len(group) == 3:
+        break
+expected = to_checksum_address_many(group)  # does not use the cache
+deadline = time.monotonic() + 2
+problems = []
+
+
+def checksum(seed: int) -> None:
+    calls = list(zip(group, expected)) * 200
+    random.Random(seed).shuffle(calls)
+    while time.monotonic() < deadline and not problems:
+        for address, result in calls:
+            if to_checksum_address(address) != result:
+                problems.append(f"wrong result for {address}")
+                return
+
+
+threads = [threading.Thread(target=checksum, args=(seed,)) for seed in range(4)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+sys.exit("; ".join(problems) if problems else 0)
+"""
+
+
+@pytest.mark.skipif(
+    not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="needs a free-threaded build"
+)
+def test_cache_slot_shared_by_threads(tmp_path) -> None:
+    # Without the GIL several threads can read and overwrite one cache slot at the same
+    # moment. A reader must never pair one address with the hash of another.
+    # A regular build skips this: there the GIL lets only one thread into the cache at a time.
+    package_parent = os.path.dirname(os.path.dirname(os.path.abspath(cchecksum.__file__)))
+    script = CACHE_RACE_SCRIPT.replace("PACKAGE_PARENT", repr(package_parent))
+    result = subprocess.run(
+        [sys.executable, "-X", "gil=0", "-c", script],
+        cwd=tmp_path,
+        env={key: value for key, value in os.environ.items() if key != "CCHECKSUM_CACHE"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr or f"exit code {result.returncode}"
 
 
 def test_type_error() -> None:
