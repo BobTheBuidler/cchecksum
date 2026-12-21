@@ -7,6 +7,8 @@ from cython.parallel cimport prange
 from libc.stddef cimport size_t
 from libc.string cimport memcpy
 
+from os import environ
+
 from eth_typing import AnyAddress, ChecksumAddress
 
 
@@ -34,6 +36,19 @@ cdef extern from "Python.h":
 cdef extern from "_keccak.h":
     void keccak_256_40(const unsigned char* data, unsigned char* out) nogil
     const unsigned char CKSUM_HEX_LOWER_MAP[256]
+
+
+cdef extern from "_cache.h":
+    # Not declared nogil, on purpose. In a regular build the GIL is the only thing that
+    # protects the cache, and this way Cython refuses to compile a call from a nogil block.
+    void cchecksum_address_hash(const unsigned char* norm, unsigned char* hash_out)
+    unsigned int cchecksum_cache_position(const unsigned char* norm) nogil
+    int cchecksum_cache_on
+
+
+# to_checksum_address remembers the hash of recently seen addresses (see _cache.h).
+# Setting CCHECKSUM_CACHE to 0, false, off or no before the import turns that off.
+cchecksum_cache_on = environ.get("CCHECKSUM_CACHE", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
 cpdef unicode to_checksum_address(value: Union[AnyAddress, str, bytes]):
@@ -80,7 +95,9 @@ cpdef unicode to_checksum_address(value: Union[AnyAddress, str, bytes]):
     # Well-formed input in a common form is read straight from the object it arrived in.
     # Everything else, including every input that has to raise, takes the general path below.
     if normalize_directly(value, normalized):
-        keccak_256_40(normalized, hash_out)
+        # The hash comes from the cache when this address was seen recently. The GIL is
+        # held from here to the return, which the cache relies on in regular builds.
+        cchecksum_address_hash(normalized, hash_out)
         # A new str is filled in here before anything else can hold a reference to it.
         result = PyUnicode_New(42, 127)
         result_data = <char*>PyUnicode_DATA(result)
@@ -131,6 +148,9 @@ cpdef list to_checksum_address_many(object values):
 
     Accepts a sequence of address-like inputs (str/bytes/bytearray) or a packed
     bytes-like object containing concatenated 20-byte addresses.
+
+    Every address is hashed. The cache that :func:`to_checksum_address` keeps of recently
+    seen addresses is not used here, because the hashing runs without the GIL.
     """
     cdef Py_ssize_t i, n, packed_len
     cdef bytes hex_address_bytes
@@ -276,6 +296,33 @@ cpdef list to_checksum_address_many(object values):
         memcpy(PyUnicode_DATA(result), result_ptr + (i * 42), 42)
         output[i] = result
     return output
+
+
+def _cache_enabled() -> bool:
+    """Whether to_checksum_address is remembering the hashes of recently seen addresses."""
+    return cchecksum_cache_on != 0
+
+
+def _cache_slot(bytes normalized) -> tuple:
+    """
+    Where the cache keeps an address: its slot number and its one-byte tag.
+
+    ``normalized`` is the address as the cache sees it: 40 lowercase hex characters, as
+    ``bytes``. Two addresses with the same slot number replace each other in the cache. If
+    their tags match as well, telling them apart is left to the comparison of the whole
+    address. This exists so the tests can find such addresses; it reads nothing from the
+    cache and changes nothing.
+
+    It deliberately does not accept every form of address. That would make it one more
+    caller of normalize_directly, and with one more caller the compiler stops inlining that
+    function into to_checksum_address, which slows every call down.
+    """
+    cdef unsigned int position
+
+    if PyBytes_GET_SIZE(normalized) != 40:
+        raise ValueError(f"Expected 40 lowercase hex characters, got {repr(normalized)}")
+    position = cchecksum_cache_position(<const unsigned char*>PyBytes_AS_STRING(normalized))
+    return position >> 8, position & 0xFF
 
 
 cdef inline bint normalize_directly(object value, unsigned char* normalized) except -1:
@@ -484,4 +531,4 @@ cdef bytes lowercase_ascii_and_validate(bytes src):
     return result
 
 
-del AnyAddress, ChecksumAddress
+del AnyAddress, ChecksumAddress, environ
